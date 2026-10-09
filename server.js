@@ -16,7 +16,7 @@ const PASSPHRASE = (process.env.PASSPHRASE || "changeme").trim();
 const DATA_DIR = (process.env.DATA_DIR || __dirname).trim();
 const DATA_FILE = path.join(DATA_DIR, "data.json");
 const SEED_FILE = path.join(__dirname, "seed.json");
-const KEYS = ["contacts", "targets", "templates", "profile", "saved", "resume", "letters", "inboxJobs", "inboxSeen", "jobSummaries"];
+const KEYS = ["contacts", "targets", "templates", "profile", "saved", "resume", "letters", "inboxJobs", "inboxSeen", "jobSummaries", "schedule"];
 
 // ---- storage ----
 let store = {};
@@ -663,6 +663,88 @@ async function handleDav(req, res, p) {
   return res.end("DESK/TRACK contacts are read-only here. Edit them in the app."), true;
 }
 
+// ---- Live calendar feed (subscribe once, refreshes itself) ----
+// Served over plain GET so it works through Render's edge, unlike CalDAV.
+function icsEscape(t) {
+  return String(t == null ? "" : t).replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+}
+function icsFold(line) {
+  if (Buffer.byteLength(line, "utf8") <= 74) return line;
+  const out = []; let cur = "";
+  for (const ch of line) {
+    if (Buffer.byteLength(cur + ch, "utf8") > (out.length ? 73 : 74)) { out.push(cur); cur = ""; }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out.join("\r\n ");
+}
+function stampUTC(d) { return new Date(d).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, ""); }
+function localStamp(dateStr, timeStr) {
+  return dateStr.replace(/-/g, "") + "T" + (timeStr || "09:00").replace(":", "") + "00";
+}
+function addMinutes(dateStr, timeStr, mins) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const [hh, mm] = (timeStr || "09:00").split(":").map(Number);
+  const t = new Date(y, m - 1, d, hh, mm + (Number(mins) || 30));
+  const p = (n) => String(n).padStart(2, "0");
+  return `${t.getFullYear()}${p(t.getMonth() + 1)}${p(t.getDate())}T${p(t.getHours())}${p(t.getMinutes())}00`;
+}
+
+function buildICS() {
+  const now = stampUTC(Date.now());
+  const L = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//DESK-TRACK//Job Search//EN",
+    "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+    "X-WR-CALNAME:DESK/TRACK", "NAME:DESK/TRACK",
+    "X-WR-CALDESC:Interviews, calls, follow-ups and deadlines from DESK/TRACK",
+    "REFRESH-INTERVAL;VALUE=DURATION:PT1H", "X-PUBLISHED-TTL:PT1H",
+  ];
+  const ev = (uid, startLocal, endLocal, summary, desc, alarmMins) => {
+    L.push("BEGIN:VEVENT", `UID:${uid}@desktrack`, `DTSTAMP:${now}`,
+      `DTSTART:${startLocal}`, `DTEND:${endLocal}`,
+      icsFold(`SUMMARY:${icsEscape(summary)}`));
+    if (desc) L.push(icsFold(`DESCRIPTION:${icsEscape(desc)}`));
+    if (alarmMins != null) L.push("BEGIN:VALARM", `TRIGGER:-PT${alarmMins}M`, "ACTION:DISPLAY", "DESCRIPTION:Reminder", "END:VALARM");
+    L.push("END:VEVENT");
+  };
+
+  (store.schedule || []).forEach((it) => {
+    if (!it.date) return;
+    const start = localStamp(it.date, it.time);
+    const end = addMinutes(it.date, it.time, it.mins);
+    const bits = [it.who, it.firm, it.what, it.notes].filter(Boolean).join(" \u00b7 ");
+    L.push("BEGIN:VEVENT", `UID:${it.id}@desktrack`, `DTSTAMP:${now}`,
+      `DTSTART:${start}`, `DTEND:${end}`, icsFold(`SUMMARY:${icsEscape(it.title)}`));
+    if (bits) L.push(icsFold(`DESCRIPTION:${icsEscape(bits)}`));
+    if (it.repeat) L.push("RRULE:FREQ=WEEKLY" + (it.repeatUntil ? `;UNTIL=${it.repeatUntil.replace(/-/g, "")}T235900Z` : ";COUNT=12"));
+    L.push("BEGIN:VALARM", "TRIGGER:-PT15M", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "END:VALARM", "END:VEVENT");
+  });
+
+  (store.contacts || []).forEach((c) => {
+    if (!c.followUpDate) return;
+    ev(`fu-${c.id}-${c.followUpDate}`, localStamp(c.followUpDate, "09:00"), addMinutes(c.followUpDate, "09:00", 15),
+      `Follow up: ${c.name}`, [c.firm, c.phone, c.email].filter(Boolean).join(" \u00b7 "), 0);
+  });
+
+  (store.saved || []).forEach((j) => {
+    if (!j.deadline || j.stage === "Closed") return;
+    ev(`dl-${j.id}`, localStamp(j.deadline, "08:00"), addMinutes(j.deadline, "08:00", 15),
+      `Deadline: ${j.title}`, [j.firm, j.stage, j.champion ? "via " + j.champion : ""].filter(Boolean).join(" \u00b7 "), 60);
+  });
+
+  L.push("END:VCALENDAR");
+  return L.join("\r\n") + "\r\n";
+}
+
+function calendarToken() {
+  const p = store.profile || {};
+  if (p.calToken) return p.calToken;
+  const t = crypto.randomBytes(16).toString("hex");
+  store.profile = { ...p, calToken: t };
+  persist();
+  return t;
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -691,6 +773,20 @@ const server = http.createServer(async (req, res) => {
       const up = await fetchUpstream(target, "GET");
       return send(res, up.status, up.body);
     } catch (e) { return send(res, 502, { error: String(e.message || e) }); }
+  }
+
+  if (req.method === "GET" || req.method === "HEAD") {
+    const m = p.match(/^\/calendar\/([a-f0-9]{32})\.ics$/i);
+    if (m) {
+      if (m[1] !== calendarToken()) { res.writeHead(404); return res.end(); }
+      const body = buildICS();
+      res.writeHead(200, {
+        "Content-Type": "text/calendar; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "Content-Disposition": 'inline; filename="desktrack.ics"',
+      });
+      return res.end(req.method === "HEAD" ? "" : body);
+    }
   }
 
   if (!authed(req)) return send(res, 401, { error: "unauthorized" });
@@ -790,6 +886,10 @@ const server = http.createServer(async (req, res) => {
       const text = (j.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
       return send(res, 200, { text, model: j.model, usage: j.usage || null });
     } catch (e) { return send(res, 502, { error: String(e.message || e) }); }
+  }
+
+  if (p === "/api/calendar/link" && req.method === "GET") {
+    return send(res, 200, { path: `/calendar/${calendarToken()}.ics` });
   }
 
   if (p === "/api/inbox/status" && req.method === "GET") {
