@@ -16,7 +16,7 @@ const PASSPHRASE = (process.env.PASSPHRASE || "changeme").trim();
 const DATA_DIR = (process.env.DATA_DIR || __dirname).trim();
 const DATA_FILE = path.join(DATA_DIR, "data.json");
 const SEED_FILE = path.join(__dirname, "seed.json");
-const KEYS = ["contacts", "targets", "templates", "profile", "saved", "resume", "letters", "inboxJobs", "inboxSeen", "jobSummaries", "schedule"];
+const KEYS = ["contacts", "targets", "templates", "profile", "saved", "resume", "letters", "inboxJobs", "inboxSeen", "jobSummaries", "schedule", "prepPacks"];
 
 // ---- storage ----
 let store = {};
@@ -745,6 +745,107 @@ function calendarToken() {
   return t;
 }
 
+// firm matching, mirrored from the app so "Trumid" matches "Trumid Financial"
+const normFirm = (x) => String(x || "").toLowerCase().replace(/[.,]/g, "")
+  .replace(/\b(llc|inc|corp|corporation|ltd|lp|co|company|capital|markets|securities|partners|management|group|financial|bank|holdings|americas|international|global|na|usa|us)\b/g, "")
+  .replace(/\s+/g, " ").trim();
+function firmMatches(cf, tf) {
+  const a = normFirm(cf), b = normFirm(tf);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return a.length >= 3 && b.length >= 3 && (a.includes(b) || b.includes(a));
+}
+
+// ---- interview prep pack: your people + the posting + what the firm is in the news for ----
+async function fetchFirmNews(firm) {
+  if (!firm) return [];
+  try {
+    const q = encodeURIComponent(`"${firm}" (trading OR sales OR credit OR hiring OR markets)`);
+    const r = await fetch(`https://news.google.com/rss/search?q=${q}&hl=en-US&gl=US&ceid=US:en`, {
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; DeskTrack/1.0)" },
+    });
+    if (!r.ok) return [];
+    const xml = await r.text();
+    const items = xml.split("<item>").slice(1, 9);
+    const cutoff = Date.now() - 270 * 86400000;
+    return items.map((it) => {
+      const t = /<title>([\s\S]*?)<\/title>/.exec(it);
+      const d = /<pubDate>([\s\S]*?)<\/pubDate>/.exec(it);
+      const title = t ? t[1].replace(/<!\[CDATA\[|\]\]>/g, "").trim() : "";
+      const when = d ? Date.parse(d[1]) : 0;
+      return { title, when };
+    }).filter((x) => x.title && (!x.when || x.when > cutoff)).slice(0, 6);
+  } catch (e) { return []; }
+}
+
+const PREP_SYSTEM = [
+  "You prepare a candidate for a fixed income sales & trading interview.",
+  "Output GitHub-flavoured markdown with these sections, omitting any you have nothing real for:",
+  "**The seat** — 2-3 bullets on the desk, product and what the job actually involves.",
+  "**Your angle** — 3-4 bullets connecting THIS candidate's background to THIS seat, drawn only from the resume.",
+  "**People you know here** — 1-3 bullets naming your real contacts there and how to use them. Omit entirely if there are none.",
+  "**The firm right now** — 1-3 bullets from the supplied headlines, each with roughly when it happened. Omit if no headlines.",
+  "**Questions they'll ask** — 4-6 likely questions for this specific desk, not generic ones.",
+  "**Questions to ask them** — 3 sharp questions that show desk knowledge.",
+  "Rules: never invent experience, deals, names or headlines. Keep each bullet under 25 words.",
+  "No preamble, no sign-off, no restating the job title.",
+].join(" ");
+
+async function buildPrepPack(jobId, force) {
+  const cache = store.prepPacks || {};
+  if (cache[jobId] && !force) return { ...cache[jobId], cached: true };
+  if (!anthropicKey()) throw new Error("Add your Anthropic API key in the Letters tab first.");
+  const job = (store.saved || []).find((j) => String(j.id) === String(jobId));
+  if (!job) throw new Error("That job is not in your pipeline.");
+
+  const people = (store.contacts || []).filter((c) => c.firm && job.firm && firmMatches(c.firm, job.firm));
+  const peopleText = people.slice(0, 6).map((c) => {
+    const last = (c.log || [])[0];
+    return `- ${c.name}${c.desk ? ` (${c.desk})` : ""}${c.referredBy ? `, introduced via ${c.referredBy}` : ""}` +
+      `, status ${c.status || "unknown"}${last ? `, last contact: ${last.text}` : ""}`;
+  }).join("\n");
+
+  const news = await fetchFirmNews(job.firm);
+  const newsText = news.map((n) => `- ${n.title}${n.when ? ` (${new Date(n.when).toISOString().slice(0, 10)})` : ""}`).join("\n");
+
+  let desc = (store.jobSummaries || {})[job.id] ? store.jobSummaries[job.id].summary : "";
+  if (!desc) {
+    const fetched = await fetchJobDescription({ detailUrl: job.detailUrl, url: job.url });
+    desc = (fetched || "").slice(0, 9000);
+  }
+
+  const content = [];
+  if (store.resume) {
+    content.push(store.resume.kind === "pdf"
+      ? { type: "document", source: { type: "base64", media_type: store.resume.media, data: store.resume.data } }
+      : { type: "text", text: `--- RESUME ---\n${store.resume.text}` });
+  }
+  content.push({ type: "text", text: [
+    `ROLE: ${job.title}`,
+    `FIRM: ${job.firm || "—"}`,
+    job.location ? `LOCATION: ${job.location}` : "",
+    `MY STAGE: ${job.stage}${job.subStage ? " — " + job.subStage : ""}`,
+    job.notes ? `MY NOTES: ${job.notes}` : "",
+    desc ? `POSTING:\n${desc}` : "",
+    peopleText ? `PEOPLE I KNOW AT THIS FIRM:\n${peopleText}` : "",
+    newsText ? `RECENT HEADLINES ABOUT THIS FIRM:\n${newsText}` : "",
+    "Write the prep pack now.",
+  ].filter(Boolean).join("\n\n") });
+
+  const r = await callClaude({ system: PREP_SYSTEM, content, max_tokens: 2000 });
+  const rec = {
+    text: (r.text || "").trim(),
+    at: Date.now(),
+    people: people.length,
+    headlines: news.length,
+    usage: r.usage || null,
+  };
+  cache[jobId] = rec;
+  store.prepPacks = cache;
+  persist();
+  return { ...rec, cached: false };
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -1000,6 +1101,43 @@ const server = http.createServer(async (req, res) => {
       store.jobSummaries = cache;
       persist();
       return send(res, 200, { ...rec, cached: false });
+    } catch (e) {
+      return send(res, 502, { error: String(e.message || e) });
+    }
+  }
+
+  if (p === "/api/ai/touchpoint" && req.method === "POST") {
+    const body = await readBody(req);
+    const raw = String(body.transcript || "").trim();
+    if (!raw) return send(res, 400, { error: "nothing to work with" });
+    if (!anthropicKey()) return send(res, 400, { error: "Add your Anthropic API key in the Letters tab first." });
+    try {
+      const r = await callClaude({
+        system: [
+          "You turn a spoken note about a networking call into a CRM entry.",
+          "Return ONLY JSON, no prose and no markdown fences:",
+          '{"summary": string, "followUpDays": number|null, "status": "Reached out"|"Replied"|"Met"|null}',
+          "summary: one line, under 18 words, past tense, concrete. Keep names, firms, numbers and commitments.",
+          "followUpDays: what the note implies (\"call me in two weeks\" -> 14). null if nothing was implied.",
+          "status: Met if they spoke or met, Replied if the contact responded, else null. Never invent facts.",
+        ].join(" "),
+        max_tokens: 400,
+        content: [{ type: "text", text: `CONTACT: ${body.who || "unknown"}${body.firm ? " at " + body.firm : ""}\n\nSPOKEN NOTE:\n${raw}` }],
+      });
+      let out = {};
+      try { out = JSON.parse(r.text.replace(/^```(?:json)?/i, "").replace(/```$/, "").trim()); } catch { out = {}; }
+      return send(res, 200, {
+        summary: String(out.summary || raw).slice(0, 200),
+        followUpDays: Number.isFinite(out.followUpDays) ? out.followUpDays : null,
+        status: ["Reached out", "Replied", "Met"].includes(out.status) ? out.status : null,
+      });
+    } catch (e) { return send(res, 502, { error: String(e.message || e) }); }
+  }
+
+  if (p === "/api/ai/prep" && req.method === "POST") {
+    const body = await readBody(req);
+    try {
+      return send(res, 200, await buildPrepPack(String(body.jobId || ""), !!body.force));
     } catch (e) {
       return send(res, 502, { error: String(e.message || e) });
     }
