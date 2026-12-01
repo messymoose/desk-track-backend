@@ -18,6 +18,22 @@ const DATA_FILE = path.join(DATA_DIR, "data.json");
 const SEED_FILE = path.join(__dirname, "seed.json");
 const KEYS = ["contacts", "targets", "templates", "profile", "saved", "resume", "letters", "inboxJobs", "inboxSeen", "jobSummaries", "schedule", "prepPacks"];
 
+// Two independent job searches in one store. "desk" deliberately keeps the
+// original unprefixed keys so existing data needs no migration and is never
+// rewritten; "race" lives behind a prefix.
+const BRANCHES = ["desk", "race"];
+const DEFAULT_BRANCH = "desk";
+const branchOf = (v) => (BRANCHES.includes(String(v || "")) ? String(v) : DEFAULT_BRANCH);
+// Absent means desk (older clients); present-but-unknown is an error, so a
+// typo can never silently write one branch's data over the other's.
+const strictBranch = (v) => {
+  if (v === null || v === undefined || v === "") return DEFAULT_BRANCH;
+  return BRANCHES.includes(String(v)) ? String(v) : null;
+};
+const bKey = (branch, key) => (branch === DEFAULT_BRANCH ? key : branch + ":" + key);
+const bGet = (branch, key) => store[bKey(branch, key)];
+const bSet = (branch, key, value) => { store[bKey(branch, key)] = value; };
+
 // ---- storage ----
 let store = {};
 function loadStore() {
@@ -89,8 +105,12 @@ const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5";
 function anthropicKey() {
   const fromEnv = (process.env.ANTHROPIC_API_KEY || "").trim();
   if (fromEnv) return fromEnv;
-  const fromStore = store.profile && store.profile.anthropicKey;
-  return (fromStore || "").trim() || null;
+  for (const b of BRANCHES) {
+    const prof = bGet(b, "profile");
+    const k = prof && prof.anthropicKey;
+    if (k && k.trim()) return k.trim();
+  }
+  return null;
 }
 
 // ---- auth ----
@@ -708,39 +728,43 @@ function buildICS() {
     L.push("END:VEVENT");
   };
 
-  (store.schedule || []).forEach((it) => {
+  for (const branch of BRANCHES) {
+  const tag = branch === DEFAULT_BRANCH ? "" : "[RACE] ";
+  const sfx = branch === DEFAULT_BRANCH ? "" : "-" + branch;
+  (bGet(branch, "schedule") || []).forEach((it) => {
     if (!it.date) return;
     const start = localStamp(it.date, it.time);
     const end = addMinutes(it.date, it.time, it.mins);
     const bits = [it.who, it.firm, it.what, it.notes].filter(Boolean).join(" \u00b7 ");
-    L.push("BEGIN:VEVENT", `UID:${it.id}@desktrack`, `DTSTAMP:${now}`,
-      `DTSTART:${start}`, `DTEND:${end}`, icsFold(`SUMMARY:${icsEscape(it.title)}`));
+    L.push("BEGIN:VEVENT", `UID:${it.id}${sfx}@desktrack`, `DTSTAMP:${now}`,
+      `DTSTART:${start}`, `DTEND:${end}`, icsFold(`SUMMARY:${icsEscape(tag + it.title)}`));
     if (bits) L.push(icsFold(`DESCRIPTION:${icsEscape(bits)}`));
     if (it.repeat) L.push("RRULE:FREQ=WEEKLY" + (it.repeatUntil ? `;UNTIL=${it.repeatUntil.replace(/-/g, "")}T235900Z` : ";COUNT=12"));
     L.push("BEGIN:VALARM", "TRIGGER:-PT15M", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "END:VALARM", "END:VEVENT");
   });
 
-  (store.contacts || []).forEach((c) => {
+  (bGet(branch, "contacts") || []).forEach((c) => {
     if (!c.followUpDate) return;
-    ev(`fu-${c.id}-${c.followUpDate}`, localStamp(c.followUpDate, "09:00"), addMinutes(c.followUpDate, "09:00", 15),
-      `Follow up: ${c.name}`, [c.firm, c.phone, c.email].filter(Boolean).join(" \u00b7 "), 0);
+    ev(`fu-${c.id}${sfx}-${c.followUpDate}`, localStamp(c.followUpDate, "09:00"), addMinutes(c.followUpDate, "09:00", 15),
+      `${tag}Follow up: ${c.name}`, [c.firm, c.phone, c.email].filter(Boolean).join(" \u00b7 "), 0);
   });
 
-  (store.saved || []).forEach((j) => {
+  (bGet(branch, "saved") || []).forEach((j) => {
     if (!j.deadline || j.stage === "Closed") return;
-    ev(`dl-${j.id}`, localStamp(j.deadline, "08:00"), addMinutes(j.deadline, "08:00", 15),
-      `Deadline: ${j.title}`, [j.firm, j.stage, j.champion ? "via " + j.champion : ""].filter(Boolean).join(" \u00b7 "), 60);
+    ev(`dl-${j.id}${sfx}`, localStamp(j.deadline, "08:00"), addMinutes(j.deadline, "08:00", 15),
+      `${tag}Deadline: ${j.title}`, [j.firm, j.stage, j.champion ? "via " + j.champion : ""].filter(Boolean).join(" \u00b7 "), 60);
   });
+  }
 
   L.push("END:VCALENDAR");
   return L.join("\r\n") + "\r\n";
 }
 
 function calendarToken() {
-  const p = store.profile || {};
+  const p = bGet(DEFAULT_BRANCH, "profile") || {};
   if (p.calToken) return p.calToken;
   const t = crypto.randomBytes(16).toString("hex");
-  store.profile = { ...p, calToken: t };
+  bSet(DEFAULT_BRANCH, "profile", { ...p, calToken: t });
   persist();
   return t;
 }
@@ -791,14 +815,14 @@ const PREP_SYSTEM = [
   "No preamble, no sign-off, no restating the job title.",
 ].join(" ");
 
-async function buildPrepPack(jobId, force) {
-  const cache = store.prepPacks || {};
+async function buildPrepPack(jobId, force, branch = DEFAULT_BRANCH) {
+  const cache = bGet(branch, "prepPacks") || {};
   if (cache[jobId] && !force) return { ...cache[jobId], cached: true };
   if (!anthropicKey()) throw new Error("Add your Anthropic API key in the Letters tab first.");
-  const job = (store.saved || []).find((j) => String(j.id) === String(jobId));
+  const job = (bGet(branch, "saved") || []).find((j) => String(j.id) === String(jobId));
   if (!job) throw new Error("That job is not in your pipeline.");
 
-  const people = (store.contacts || []).filter((c) => c.firm && job.firm && firmMatches(c.firm, job.firm));
+  const people = (bGet(branch, "contacts") || []).filter((c) => c.firm && job.firm && firmMatches(c.firm, job.firm));
   const peopleText = people.slice(0, 6).map((c) => {
     const last = (c.log || [])[0];
     return `- ${c.name}${c.desk ? ` (${c.desk})` : ""}${c.referredBy ? `, introduced via ${c.referredBy}` : ""}` +
@@ -808,17 +832,19 @@ async function buildPrepPack(jobId, force) {
   const news = await fetchFirmNews(job.firm);
   const newsText = news.map((n) => `- ${n.title}${n.when ? ` (${new Date(n.when).toISOString().slice(0, 10)})` : ""}`).join("\n");
 
-  let desc = (store.jobSummaries || {})[job.id] ? store.jobSummaries[job.id].summary : "";
+  const sums = bGet(branch, "jobSummaries") || {};
+  let desc = sums[job.id] ? sums[job.id].summary : "";
   if (!desc) {
     const fetched = await fetchJobDescription({ detailUrl: job.detailUrl, url: job.url });
     desc = (fetched || "").slice(0, 9000);
   }
 
   const content = [];
-  if (store.resume) {
-    content.push(store.resume.kind === "pdf"
-      ? { type: "document", source: { type: "base64", media_type: store.resume.media, data: store.resume.data } }
-      : { type: "text", text: `--- RESUME ---\n${store.resume.text}` });
+  const resume = bGet(branch, "resume");
+  if (resume) {
+    content.push(resume.kind === "pdf"
+      ? { type: "document", source: { type: "base64", media_type: resume.media, data: resume.data } }
+      : { type: "text", text: `--- RESUME ---\n${resume.text}` });
   }
   content.push({ type: "text", text: [
     `ROLE: ${job.title}`,
@@ -841,7 +867,7 @@ async function buildPrepPack(jobId, force) {
     usage: r.usage || null,
   };
   cache[jobId] = rec;
-  store.prepPacks = cache;
+  bSet(branch, "prepPacks", cache);
   persist();
   return { ...rec, cached: false };
 }
@@ -893,20 +919,23 @@ const server = http.createServer(async (req, res) => {
   if (!authed(req)) return send(res, 401, { error: "unauthorized" });
 
   if (p === "/api/data" && req.method === "GET") {
+    const branch = branchOf(url.searchParams.get("branch"));
     const out = {};
-    for (const k of KEYS) out[k] = store[k] ?? null;
+    for (const k of KEYS) out[k] = bGet(branch, k) ?? null;
     return send(res, 200, out);
   }
 
   if (p.startsWith("/api/data/") && req.method === "POST") {
     const key = p.slice("/api/data/".length);
     if (!KEYS.includes(key)) return send(res, 400, { error: "unknown key" });
+    const branch = strictBranch(url.searchParams.get("branch"));
+    if (!branch) return send(res, 400, { error: "unknown branch" });
     const body = await readBody(req);
     if (!("value" in body)) return send(res, 400, { error: "missing value" });
     beforeWriteBackups();   // snapshot the state BEFORE this change
-    store[key] = body.value;
+    bSet(branch, key, body.value);
     persist();
-    return send(res, 200, { ok: true, key });
+    return send(res, 200, { ok: true, key, branch });
   }
 
   if (p === "/api/backups" && req.method === "GET") {
@@ -998,7 +1027,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, {
       configured: !!c,
       user: c ? c.user : null,
-      imported: (store.inboxJobs || []).length,
+      imported: (bGet(branchOf(url.searchParams.get("branch")), "inboxJobs") || []).length,
       aiReady: !!anthropicKey(),
     });
   }
@@ -1011,12 +1040,13 @@ const server = http.createServer(async (req, res) => {
     const days = Math.min(Math.max(Number(body.days) || 14, 1), 90);
     try {
       const mail = await fetchRecentMail({ user: creds.user, pass: creds.pass, sinceDays: days, limit: 20 });
-      const seen = new Set(store.inboxSeen || []);
+      const scanBranch = branchOf(url.searchParams.get("branch"));
+      const seen = new Set(bGet(scanBranch, "inboxSeen") || []);
       const fresh = mail.filter((m) => !seen.has(m.messageId || `uid:${m.uid}`));
       if (!fresh.length) {
         return send(res, 200, { scanned: mail.length, newMail: 0, added: 0, jobs: [] });
       }
-      const existing = store.inboxJobs || [];
+      const existing = bGet(scanBranch, "inboxJobs") || [];
       const added = [];
       for (const m of fresh) {
         let parsed = [];
@@ -1051,8 +1081,8 @@ const server = http.createServer(async (req, res) => {
       }
       const byId = new Map(existing.map((j) => [j.id, j]));
       added.forEach((j) => byId.set(j.id, j));
-      store.inboxJobs = [...byId.values()].sort((a, b) => b.receivedAt - a.receivedAt).slice(0, 300);
-      store.inboxSeen = [...seen].slice(-500);
+      bSet(scanBranch, "inboxJobs", [...byId.values()].sort((a, b) => b.receivedAt - a.receivedAt).slice(0, 300));
+      bSet(scanBranch, "inboxSeen", [...seen].slice(-500));
       beforeWriteBackups();
       persist();
       return send(res, 200, { scanned: mail.length, newMail: fresh.length, added: added.length, jobs: added });
@@ -1065,7 +1095,8 @@ const server = http.createServer(async (req, res) => {
     const body = await readBody(req);
     const id = String(body.id || "").slice(0, 200);
     if (!id) return send(res, 400, { error: "missing job id" });
-    const cache = store.jobSummaries || {};
+    const sumBranch = branchOf(body.branch);
+    const cache = bGet(sumBranch, "jobSummaries") || {};
     if (cache[id] && !body.force) return send(res, 200, { ...cache[id], cached: true });
     if (!anthropicKey()) return send(res, 400, { error: "Add your Anthropic API key in the Letters tab first." });
     try {
@@ -1098,7 +1129,7 @@ const server = http.createServer(async (req, res) => {
       if (keys.length > 400) {
         keys.sort((a, b) => (cache[a].at || 0) - (cache[b].at || 0)).slice(0, keys.length - 400).forEach((k) => delete cache[k]);
       }
-      store.jobSummaries = cache;
+      bSet(sumBranch, "jobSummaries", cache);
       persist();
       return send(res, 200, { ...rec, cached: false });
     } catch (e) {
@@ -1137,7 +1168,7 @@ const server = http.createServer(async (req, res) => {
   if (p === "/api/ai/prep" && req.method === "POST") {
     const body = await readBody(req);
     try {
-      return send(res, 200, await buildPrepPack(String(body.jobId || ""), !!body.force));
+      return send(res, 200, await buildPrepPack(String(body.jobId || ""), !!body.force, branchOf(body.branch)));
     } catch (e) {
       return send(res, 502, { error: String(e.message || e) });
     }
